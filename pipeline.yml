@@ -1,0 +1,115 @@
+trigger: none
+pr: none
+
+parameters:
+  - name: runPlan
+    displayName: 'Run Terraform Plan (only plan)'
+    type: boolean
+    default: true
+  - name: runApply
+    displayName: 'Run Terraform Plan + Apply'
+    type: boolean
+    default: false
+  - name: runDestroy
+    displayName: 'Run Terraform Destroy (delete all infra)'
+    type: boolean
+    default: false
+
+variables:
+  # Ruta donde está tu main.tf
+  - name: tf_folder
+    value: '.' 
+  # Versión de Terraform a instalar
+  - name: terraform_version
+    value: '1.5.7'
+  # Nombre del fichero de salida del plan
+  - name: plan_file
+    value: 'tfplan'
+  # Nombre EXACTO del fichero que subiste a "Secure files"
+  - name: gcp_key_file
+    value: 'account_oscar.json'
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  - stage: Terraform_GCP
+    displayName: 'Terraform Lifecycle (GCP)'
+    jobs:
+      - job: Infrastructure
+        displayName: 'Terraform CLI Job'
+        steps:
+          - checkout: self
+
+          # 1. INSTALACIÓN MANUAL DE TERRAFORM
+          - script: |
+              echo "Descargando Terraform $(terraform_version)..."
+              wget -q https://releases.hashicorp.com/terraform/$(terraform_version)/terraform_$(terraform_version)_linux_amd64.zip
+              unzip -o terraform_$(terraform_version)_linux_amd64.zip
+              sudo mv terraform /usr/local/bin/
+              rm terraform_$(terraform_version)_linux_amd64.zip
+              terraform --version
+            displayName: 'Install Terraform Manual'
+
+          # 2. DESCARGAR LA SERVICE ACCOUNT KEY (account_oscar.json)
+          # Le damos el nombre "gcpAuth" para referenciarlo después.
+          - task: DownloadSecureFile@1
+            name: gcpAuth
+            displayName: 'Download GCP Key'
+            inputs:
+              secureFile: '$(gcp_key_file)'
+
+          # 3. TERRAFORM INIT
+          # Usamos la variable GOOGLE_APPLICATION_CREDENTIALS apuntando al fichero descargado.
+          - script: |
+              set -e
+              cd $(tf_folder)
+              echo "Inicializando Terraform..."
+              terraform init -input=false
+            displayName: 'Terraform Init'
+            env:
+              GOOGLE_APPLICATION_CREDENTIALS: $(gcpAuth.secureFilePath)
+
+          # 4. TERRAFORM PLAN
+          # Se ejecuta si marcamos runPlan O runApply
+          - script: |
+              set -e
+              cd $(tf_folder)
+              echo "Ejecutando Plan..."
+              terraform plan -input=false -out=$(plan_file)
+            displayName: 'Terraform Plan'
+            condition: or(eq('${{ parameters.runPlan }}', true), eq('${{ parameters.runApply }}', true))
+            env:
+              GOOGLE_APPLICATION_CREDENTIALS: $(gcpAuth.secureFilePath)
+
+          # 5. PUBLICAR ARTEFACTO (PLAN)
+          # Guarda el fichero tfplan en Azure DevOps para poder descargarlo y revisarlo.
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Plan Artifact'
+            condition: or(eq('${{ parameters.runPlan }}', true), eq('${{ parameters.runApply }}', true))
+            inputs:
+              targetPath: '$(tf_folder)/$(plan_file)'
+              artifact: 'tfplan'
+
+          # 6. TERRAFORM APPLY
+          # Solo se ejecuta si marcamos explícitamente el check "runApply" al lanzar la pipeline.
+          - script: |
+              set -e
+              cd $(tf_folder)
+              echo "Aplicando infraestructura en GCP..."
+              terraform apply -input=false -auto-approve $(plan_file)
+            displayName: 'Terraform Apply'
+            condition: eq('${{ parameters.runApply }}', true)
+            env:
+              GOOGLE_APPLICATION_CREDENTIALS: $(gcpAuth.secureFilePath)
+
+          # 7. TERRAFORM DESTROY
+          - script: |
+              set -e
+              cd $(tf_folder)
+              echo "DESTRUYENDO infraestructura en GCP..."
+              terraform destroy -input=false -auto-approve
+            displayName: 'Terraform Destroy'
+            condition: eq('${{ parameters.runDestroy }}', true)
+            env:
+              GOOGLE_APPLICATION_CREDENTIALS: $(gcpAuth.secureFilePath)
